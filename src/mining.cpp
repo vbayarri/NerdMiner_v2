@@ -18,6 +18,7 @@
 #include <map>
 #include "mbedtls/sha256.h"
 #include "i2c_master.h"
+#include <lwip/dns.h>
 
 //10 Jobs per second
 #define NONCE_PER_JOB_SW 4096
@@ -89,11 +90,19 @@ bool checkPoolConnection(void) {
   //and the client can never connect until the device is rebooted.
   if(serverIP == IPAddress(1,1,1,1)) {
     if (WiFi.hostByName(Settings.PoolAddress.c_str(), serverIP) != 1 || serverIP == IPAddress(0,0,0,0)) {
-      Serial.println("DNS resolve failed, will retry next attempt");
-      serverIP = IPAddress(1,1,1,1); //keep unresolved so we retry
-      return false;
+      Serial.println("DNS resolve failed or blocked (0.0.0.0), trying fallback DNS (8.8.8.8 / 1.1.1.1)...");
+      ip_addr_t dns1, dns2;
+      IP_ADDR4(&dns1, 8, 8, 8, 8);
+      IP_ADDR4(&dns2, 1, 1, 1, 1);
+      dns_setserver(0, &dns1);
+      dns_setserver(1, &dns2);
+      if (WiFi.hostByName(Settings.PoolAddress.c_str(), serverIP) != 1 || serverIP == IPAddress(0,0,0,0)) {
+        Serial.println("DNS resolve failed, will retry next attempt");
+        serverIP = IPAddress(1,1,1,1); //keep unresolved so we retry
+        return false;
+      }
     }
-    Serial.printf("Resolved DNS got: %s\n", serverIP.toString());
+    Serial.printf("Resolved DNS got: %s\n", serverIP.toString().c_str());
   }
 
   //Try connecting pool IP
