@@ -21,8 +21,10 @@
 #include <lwip/dns.h>
 
 //10 Jobs per second
-#define NONCE_PER_JOB_SW 4096
-#define NONCE_PER_JOB_HW 16*1024
+#define NONCE_PER_JOB_SW 16384
+#define NONCE_PER_JOB_HW 64*1024
+#define JOB_QUEUE_DEPTH  8
+#define JOB_RESULT_MAX   64
 
 //#define I2C_SLAVE
 
@@ -372,9 +374,12 @@ void runStratumWorker(void *name) {
                                           last_job_time = millis();
                                           mLastTXtoPool = last_job_time;
 
-                                          uint32_t mh = hashes/1000000;
-                                          Mhashes += mh;
-                                          hashes -= mh*1000000;
+                                          {
+                                            std::lock_guard<std::mutex> lock(s_job_mutex);
+                                            uint32_t mh = hashes/1000000;
+                                            Mhashes += mh;
+                                            hashes -= mh*1000000;
+                                          }
 
                                           //Prepare data for new jobs
                                           mMiner=calculateMiningData(mWorker, mJob);
@@ -415,7 +420,7 @@ void runStratumWorker(void *name) {
 
                                           {
                                             std::lock_guard<std::mutex> lock(s_job_mutex);
-                                            for (int i = 0; i < 4; ++ i)
+                                            for (int i = 0; i < JOB_QUEUE_DEPTH; ++ i)
                                             {
                                               #if 1
                                               JobPush( s_job_request_list_sw, job_pool, nonce_pool, NONCE_PER_JOB_SW, currentPoolDifficulty, mMiner.bytearray_blockheader, diget_mid, bake);
@@ -536,7 +541,7 @@ void runStratumWorker(void *name) {
       s_job_result_list.clear();
 
 #if 1
-      while (s_job_request_list_sw.size() < 4)
+      while (s_job_request_list_sw.size() < JOB_QUEUE_DEPTH)
       {
         JobPush( s_job_request_list_sw, job_pool, nonce_pool, NONCE_PER_JOB_SW, currentPoolDifficulty, mMiner.bytearray_blockheader, diget_mid, bake);
         #ifdef RANDOM_NONCE
@@ -548,7 +553,7 @@ void runStratumWorker(void *name) {
 #endif
 
       #ifdef HARDWARE_SHA265
-      while (s_job_request_list_hw.size() < 4)
+      while (s_job_request_list_hw.size() < JOB_QUEUE_DEPTH)
       {
         #if defined(CONFIG_IDF_TARGET_ESP32)
           JobPush( s_job_request_list_hw, job_pool, nonce_pool, NONCE_PER_JOB_HW, currentPoolDifficulty, sha_buffer_swap, hw_midstate, bake);
@@ -569,7 +574,6 @@ void runStratumWorker(void *name) {
       std::shared_ptr<JobResult> res = job_result_list.front();
       job_result_list.pop_front();
 
-      hashes += res->nonce_count;
       if (res->difficulty > currentPoolDifficulty && job_pool == res->id && res->nonce != 0xFFFFFFFF)
       {
         if (!client.connected())
@@ -618,7 +622,8 @@ void minerWorkerSw(void * task_id)
       std::lock_guard<std::mutex> lock(s_job_mutex);
       if (result)
       {
-        if (s_job_result_list.size() < 16)
+        hashes += result->nonce_count;
+        if (result->nonce != 0xFFFFFFFF && s_job_result_list.size() < JOB_RESULT_MAX)
           s_job_result_list.push_back(result);
         result.reset();
       }
@@ -825,7 +830,8 @@ void minerWorkerHw(void * task_id)
       std::lock_guard<std::mutex> lock(s_job_mutex);
       if (result)
       {
-        if (s_job_result_list.size() < 16)
+        hashes += result->nonce_count;
+        if (result->nonce != 0xFFFFFFFF && s_job_result_list.size() < JOB_RESULT_MAX)
           s_job_result_list.push_back(result);
         result.reset();
       }
@@ -1073,7 +1079,8 @@ void minerWorkerHw(void * task_id)
       std::lock_guard<std::mutex> lock(s_job_mutex);
       if (result)
       {
-        if (s_job_result_list.size() < 16)
+        hashes += result->nonce_count;
+        if (result->nonce != 0xFFFFFFFF && s_job_result_list.size() < JOB_RESULT_MAX)
           s_job_result_list.push_back(result);
         result.reset();
       }
@@ -1259,7 +1266,11 @@ void runMonitor(void *name)
     { 
       mLastCheck = now_millis;
       last_update_millis = now_millis;
-      unsigned long currentKHashes = (Mhashes * 1000) + hashes / 1000;
+      unsigned long currentKHashes;
+      {
+        std::lock_guard<std::mutex> lock(s_job_mutex);
+        currentKHashes = (Mhashes * 1000) + hashes / 1000;
+      }
       elapsedKHs = currentKHashes - totalKHashes;
       totalKHashes = currentKHashes;
 
