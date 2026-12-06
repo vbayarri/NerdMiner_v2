@@ -24,7 +24,7 @@
 #include <math.h>
 #include <string.h>
 
-//#pragma GCC optimize ("Ofast")
+#pragma GCC optimize ("O3")
 //#pragma GCC optimize ("jump-tables")
 //#pragma GCC optimize ("tree-switch-conversion")
 //#pragma GCC optimize ("no-stack-check")
@@ -454,12 +454,33 @@ IRAM_ATTR bool nerd_sha256d(nerdSHA256_context* midstate, const uint8_t* dataIn,
 }
 
 
-IRAM_ATTR void nerd_sha256_bake(const uint32_t* digest, const uint8_t* dataIn, uint32_t* bake)  //15 words
+#define P_CONST(a, b, c, d, e, f, g, h, K_PLUS_W) \
+    { \
+        temp1 = h + S3(e) + F1(e, f, g) + (K_PLUS_W); \
+        temp2 = S2(a) + F0(a, b, c); \
+        d += temp1; \
+        h = temp1 + temp2; \
+    }
+
+/* Super-Bake layout (22 words):
+ * bake[0..2]  : W[0..2]
+ * bake[3..4]  : W[16..17]
+ * bake[5..12] : state A[0..7] after rounds 0, 1, 2
+ * bake[13]    : r3_t1_base = a[4] + S3(a[1]) + F1(a[1], a[2], a[3]) + K[3]
+ * bake[14]    : r3_t2      = S2(a[5]) + F0(a[5], a[6], a[7])
+ * bake[15]    : r4_k_h     = a[3] + K[4] + 0x80000000U
+ * bake[16]    : r4_a5_and_a6 = a[5] & a[6]
+ * bake[17]    : r4_a5_or_a6  = a[5] | a[6]
+ * bake[18]    : r5_k_h     = a[2] + K[5]
+ * bake[19]    : r6_k_h     = a[1] + K[6]
+ * bake[20]    : r18_base   = S1(W[16]) + W[2]
+ * bake[21]    : r19_base   = S1(W[17]) + 0x11002000U
+ */
+IRAM_ATTR void nerd_sha256_bake(const uint32_t* digest, const uint8_t* dataIn, uint32_t* bake)
 {
     bake[0] = GET_UINT32_BE(dataIn, 0);
     bake[1] = GET_UINT32_BE(dataIn, 4);
     bake[2] = GET_UINT32_BE(dataIn, 8);
-    //w[3] = GET_UINT32_BE(dataIn, 12);
 
     bake[3] = S1(  0) + 0 + S0(bake[1]) + bake[0];
     bake[4] = S1(640) + 0 + S0(bake[2]) + bake[1];
@@ -479,266 +500,256 @@ IRAM_ATTR void nerd_sha256_bake(const uint32_t* digest, const uint8_t* dataIn, u
     P(a[7], a[0], a[1], a[2], a[3], a[4], a[5], a[6], bake[1], K[1]);
     P(a[6], a[7], a[0], a[1], a[2], a[3], a[4], a[5], bake[2], K[2]);
 
-    //P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], W[3], K[3]);
-    //P(a,    b,    c,    d,    e,    f,    g,    h,    x,    K)
-    bake[13] = a[4] + S3(a[1]) + F1(a[1], a[2], a[3]) + K[3];// + x;
+    bake[13] = a[4] + S3(a[1]) + F1(a[1], a[2], a[3]) + K[3];
     bake[14] = S2(a[5]) + F0(a[5], a[6], a[7]);
+    bake[15] = a[3] + K[4] + 0x80000000U;
+    bake[16] = a[5] & a[6];
+    bake[17] = a[5] | a[6];
+    bake[18] = a[2] + K[5];
+    bake[19] = a[1] + K[6];
+    bake[20] = S1(bake[3]) + bake[2];
+    bake[21] = S1(bake[4]) + 0x11002000U;
 }
 
 
 IRAM_ATTR bool nerd_sha256d_baked(const uint32_t* digest, const uint8_t* dataIn, const uint32_t* bake, uint8_t* doubleHash)
 {
     uint32_t temp1, temp2;
-    //*********** Init 1rst SHA ***********
-
-    //W0 W1 W2 is same !!
-    uint32_t W[64] = { bake[0], bake[1], bake[2], GET_UINT32_BE(dataIn, 12),
-                0x80000000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 640 };
-    W[16] = bake[3];
-    W[17] = bake[4];
+    const uint32_t nonce_be = GET_UINT32_BE(dataIn, 12);
 
     const uint32_t* a = bake + 5;
-    uint32_t A[8] = { a[0], a[1], a[2], a[3],
-                      a[4], a[5], a[6], a[7] };
+    uint32_t A0 = a[0], A1 = a[1], A2 = a[2], A3;
+    uint32_t A4,        A5 = a[5], A6 = a[6], A7 = a[7];
 
-    //P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], W[0], K[0]);
-    //P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], W[1], K[1]);
-    //P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], W[2], K[2]);
+    // Round 3:
+    temp1 = bake[13] + nonce_be;
+    A0 += temp1;
+    A4 = temp1 + bake[14];
 
-    //P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], W[3], K[3]);
-    //P(a,    b,    c,    d,    e,    f,    g,    h,    x,    K)
-    temp1 = bake[13] + W[3];
-    temp2 = bake[14];
-    A[0] += temp1;
-    A[4] = temp1 + temp2;
+    // Round 4 (W[4] = 0x80000000 folded into bake[15]):
+    temp1 = bake[15] + S3(A0) + F1(A0, A1, A2);
+    temp2 = S2(A4) + (bake[16] | (A4 & bake[17]));
+    A7 += temp1;
+    A3 = temp1 + temp2;
 
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], W[4], K[4]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], W[5], K[5]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], W[6], K[6]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], W[7], K[7]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], W[8], K[8]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], W[9], K[9]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], W[10], K[10]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], W[11], K[11]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], W[12], K[12]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], W[13], K[13]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], W[14], K[14]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], W[15], K[15]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], W[16], K[16]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], W[17], K[17]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], R(18), K[18]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], R(19), K[19]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], R(20), K[20]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], R(21), K[21]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], R(22), K[22]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], R(23), K[23]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], R(24), K[24]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], R(25), K[25]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], R(26), K[26]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], R(27), K[27]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], R(28), K[28]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], R(29), K[29]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], R(30), K[30]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], R(31), K[31]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], R(32), K[32]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], R(33), K[33]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], R(34), K[34]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], R(35), K[35]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], R(36), K[36]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], R(37), K[37]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], R(38), K[38]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], R(39), K[39]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], R(40), K[40]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], R(41), K[41]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], R(42), K[42]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], R(43), K[43]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], R(44), K[44]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], R(45), K[45]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], R(46), K[46]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], R(47), K[47]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], R(48), K[48]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], R(49), K[49]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], R(50), K[50]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], R(51), K[51]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], R(52), K[52]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], R(53), K[53]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], R(54), K[54]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], R(55), K[55]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], R(56), K[56]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], R(57), K[57]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], R(58), K[58]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], R(59), K[59]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], R(60), K[60]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], R(61), K[61]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], R(62), K[62]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], R(63), K[63]);
+    // Round 5 (W[5] = 0, a[2] + K[5] folded into bake[18]):
+    temp1 = bake[18] + S3(A7) + F1(A7, A0, A1);
+    temp2 = S2(A3) + F0(A3, A4, A5);
+    A6 += temp1;
+    A2 = temp1 + temp2;
 
-    //*********** end SHA_finish ***********
+    // Round 6 (W[6] = 0, a[1] + K[6] folded into bake[19]):
+    temp1 = bake[19] + S3(A6) + F1(A6, A7, A0);
+    temp2 = S2(A2) + F0(A2, A3, A4);
+    A5 += temp1;
+    A1 = temp1 + temp2;
 
-     /* Calculate the second hash (double SHA-256) */
+    // Rounds 7..17 (W[7..14] = 0, W[15] = 640, W[16..17] = bake[3..4]):
+    P_CONST(A1, A2, A3, A4, A5, A6, A7, A0, K[7]);
+    P_CONST(A0, A1, A2, A3, A4, A5, A6, A7, K[8]);
+    P_CONST(A7, A0, A1, A2, A3, A4, A5, A6, K[9]);
+    P_CONST(A6, A7, A0, A1, A2, A3, A4, A5, K[10]);
+    P_CONST(A5, A6, A7, A0, A1, A2, A3, A4, K[11]);
+    P_CONST(A4, A5, A6, A7, A0, A1, A2, A3, K[12]);
+    P_CONST(A3, A4, A5, A6, A7, A0, A1, A2, K[13]);
+    P_CONST(A2, A3, A4, A5, A6, A7, A0, A1, K[14]);
+    P_CONST(A1, A2, A3, A4, A5, A6, A7, A0, K[15] + 640U);
 
-    W[0] = A[0] + digest[0];
-    W[1] = A[1] + digest[1];
-    W[2] = A[2] + digest[2];
-    W[3] = A[3] + digest[3];
-    W[4] = A[4] + digest[4];
-    W[5] = A[5] + digest[5];
-    W[6] = A[6] + digest[6];
-    W[7] = A[7] + digest[7];
-    W[8] = 0x80000000;
-    W[9] = 0;
-    W[10] = 0;
-    W[11] = 0;
-    W[12] = 0;
-    W[13] = 0;
-    W[14] = 0;
-    W[15] = 256;
+    uint32_t w00 = bake[3];
+    uint32_t w01 = bake[4];
+    P(A0, A1, A2, A3, A4, A5, A6, A7, w00, K[16]);
+    P(A7, A0, A1, A2, A3, A4, A5, A6, w01, K[17]);
 
+    // Rounds 18..31 (zero-eliminated schedule using 16 scalar variables w00..w15):
+    uint32_t w02 = bake[20] + S0(nonce_be);
+    P(A6, A7, A0, A1, A2, A3, A4, A5, w02, K[18]);
 
-    A[0] = 0x6A09E667;
-    A[1] = 0xBB67AE85;
-    A[2] = 0x3C6EF372;
-    A[3] = 0xA54FF53A;
-    A[4] = 0x510E527F;
-    A[5] = 0x9B05688C;
-    A[6] = 0x1F83D9AB;
-    A[7] = 0x5BE0CD19;
+    uint32_t w03 = bake[21] + nonce_be;
+    P(A5, A6, A7, A0, A1, A2, A3, A4, w03, K[19]);
 
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], W[0], K[0]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], W[1], K[1]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], W[2], K[2]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], W[3], K[3]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], W[4], K[4]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], W[5], K[5]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], W[6], K[6]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], W[7], K[7]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], W[8], K[8]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], W[9], K[9]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], W[10], K[10]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], W[11], K[11]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], W[12], K[12]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], W[13], K[13]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], W[14], K[14]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], W[15], K[15]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], R(16), K[16]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], R(17), K[17]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], R(18), K[18]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], R(19), K[19]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], R(20), K[20]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], R(21), K[21]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], R(22), K[22]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], R(23), K[23]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], R(24), K[24]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], R(25), K[25]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], R(26), K[26]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], R(27), K[27]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], R(28), K[28]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], R(29), K[29]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], R(30), K[30]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], R(31), K[31]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], R(32), K[32]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], R(33), K[33]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], R(34), K[34]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], R(35), K[35]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], R(36), K[36]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], R(37), K[37]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], R(38), K[38]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], R(39), K[39]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], R(40), K[40]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], R(41), K[41]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], R(42), K[42]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], R(43), K[43]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], R(44), K[44]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], R(45), K[45]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], R(46), K[46]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], R(47), K[47]);
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], R(48), K[48]);
-    P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], R(49), K[49]);
-    P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], R(50), K[50]);
-    P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], R(51), K[51]);
-    P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], R(52), K[52]);
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], R(53), K[53]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], R(54), K[54]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], R(55), K[55]);
-    
-    //Unroll 56 - worse performace
-    P(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], R(56), K[56]);
+    uint32_t w04 = S1(w02) + 0x80000000U;
+    P(A4, A5, A6, A7, A0, A1, A2, A3, w04, K[20]);
 
-    //Unroll 57
-    //P(A[7], A[0], A[1], A[2], A[3], A[4], A[5], A[6], R(57), K[57]);
-    //P(a,    b,    c,    d,    e,    f,    g,    h,    x,     K)
-    uint32_t m1 = A[6] + S3(A[3]) + F1(A[3], A[4], A[5]) + K[57] + R(57);
-    //uint32_t m2 = S2(A[7]) + F0(A[7], A[0], A[1]);
-    A[2] += m1;
-    //A[6] = m1 + m2;
-    uint32_t d57_a1 = A[1];
+    uint32_t w05 = S1(w03);
+    P(A3, A4, A5, A6, A7, A0, A1, A2, w05, K[21]);
 
-    //Unroll 58
-    //P(A[6], A[7], A[0], A[1], A[2], A[3], A[4], A[5], R(58), K[58]);
-    //P(a,    b,    c,    d,    e,    f,    g,    h,    x,     K)
-    uint32_t z1 = A[5] + S3(A[2]) + F1(A[2], A[3], A[4]) + K[58] + R(58);
-    //uint32_t z2 = S2(A[6]) + F0(A[6], A[7], A[0]);
-    uint32_t d58_a0 = A[0];
-    A[1] += z1;
-    //A[5] = z1 + z2;
+    uint32_t w06 = S1(w04) + 640U;
+    P(A2, A3, A4, A5, A6, A7, A0, A1, w06, K[22]);
 
-    //Unroll 59
-    //P(A[5], A[6], A[7], A[0], A[1], A[2], A[3], A[4], R(59), K[59]);
-    //P(a,    b,    c,    d,    e,    f,    g,    h,    x,     K)
-    uint32_t t1 = A[4] + S3(A[1]) + F1(A[1], A[2], A[3]) + K[59] + R(59);
-    //uint32_t t2 = S2(A[5]) + F0(A[5], A[6], A[7]);
-    A[0] += t1;
-    //A[4] = t1 + t2;
+    uint32_t w07 = S1(w05) + w00; P(A1, A2, A3, A4, A5, A6, A7, A0, w07, K[23]);
+    uint32_t w08 = S1(w06) + w01; P(A0, A1, A2, A3, A4, A5, A6, A7, w08, K[24]);
+    uint32_t w09 = S1(w07) + w02; P(A7, A0, A1, A2, A3, A4, A5, A6, w09, K[25]);
+    uint32_t w10 = S1(w08) + w03; P(A6, A7, A0, A1, A2, A3, A4, A5, w10, K[26]);
+    uint32_t w11 = S1(w09) + w04; P(A5, A6, A7, A0, A1, A2, A3, A4, w11, K[27]);
+    uint32_t w12 = S1(w10) + w05; P(A4, A5, A6, A7, A0, A1, A2, A3, w12, K[28]);
+    uint32_t w13 = S1(w11) + w06; P(A3, A4, A5, A6, A7, A0, A1, A2, w13, K[29]);
 
-    //Unroll 60
-    //P(A[4], A[5], A[6], A[7], A[0], A[1], A[2], A[3], R(60), K[60]);
-    //P(a,    b,    c,    d,    e,    f,    g,    h,    x,     K)
-    temp1 = A[3] + S3(A[0]) + F1(A[0], A[1], A[2]) + K[60] + R(60);
-    uint32_t a7 = A[7] + temp1;
-    if ((uint32_t)(a7 & 0xFFFF) != 0x32E7)
+    uint32_t w14 = S1(w12) + w07 + S0(640U);
+    P(A2, A3, A4, A5, A6, A7, A0, A1, w14, K[30]);
+
+    uint32_t w15 = S1(w13) + w08 + S0(w00) + 640U;
+    P(A1, A2, A3, A4, A5, A6, A7, A0, w15, K[31]);
+
+    // Rounds 32..47 (sliding window in w00..w15):
+    w00 += S1(w14) + w09 + S0(w01); P(A0, A1, A2, A3, A4, A5, A6, A7, w00, K[32]);
+    w01 += S1(w15) + w10 + S0(w02); P(A7, A0, A1, A2, A3, A4, A5, A6, w01, K[33]);
+    w02 += S1(w00) + w11 + S0(w03); P(A6, A7, A0, A1, A2, A3, A4, A5, w02, K[34]);
+    w03 += S1(w01) + w12 + S0(w04); P(A5, A6, A7, A0, A1, A2, A3, A4, w03, K[35]);
+    w04 += S1(w02) + w13 + S0(w05); P(A4, A5, A6, A7, A0, A1, A2, A3, w04, K[36]);
+    w05 += S1(w03) + w14 + S0(w06); P(A3, A4, A5, A6, A7, A0, A1, A2, w05, K[37]);
+    w06 += S1(w04) + w15 + S0(w07); P(A2, A3, A4, A5, A6, A7, A0, A1, w06, K[38]);
+    w07 += S1(w05) + w00 + S0(w08); P(A1, A2, A3, A4, A5, A6, A7, A0, w07, K[39]);
+    w08 += S1(w06) + w01 + S0(w09); P(A0, A1, A2, A3, A4, A5, A6, A7, w08, K[40]);
+    w09 += S1(w07) + w02 + S0(w10); P(A7, A0, A1, A2, A3, A4, A5, A6, w09, K[41]);
+    w10 += S1(w08) + w03 + S0(w11); P(A6, A7, A0, A1, A2, A3, A4, A5, w10, K[42]);
+    w11 += S1(w09) + w04 + S0(w12); P(A5, A6, A7, A0, A1, A2, A3, A4, w11, K[43]);
+    w12 += S1(w10) + w05 + S0(w13); P(A4, A5, A6, A7, A0, A1, A2, A3, w12, K[44]);
+    w13 += S1(w11) + w06 + S0(w14); P(A3, A4, A5, A6, A7, A0, A1, A2, w13, K[45]);
+    w14 += S1(w12) + w07 + S0(w15); P(A2, A3, A4, A5, A6, A7, A0, A1, w14, K[46]);
+    w15 += S1(w13) + w08 + S0(w00); P(A1, A2, A3, A4, A5, A6, A7, A0, w15, K[47]);
+
+    // Rounds 48..63:
+    w00 += S1(w14) + w09 + S0(w01); P(A0, A1, A2, A3, A4, A5, A6, A7, w00, K[48]);
+    w01 += S1(w15) + w10 + S0(w02); P(A7, A0, A1, A2, A3, A4, A5, A6, w01, K[49]);
+    w02 += S1(w00) + w11 + S0(w03); P(A6, A7, A0, A1, A2, A3, A4, A5, w02, K[50]);
+    w03 += S1(w01) + w12 + S0(w04); P(A5, A6, A7, A0, A1, A2, A3, A4, w03, K[51]);
+    w04 += S1(w02) + w13 + S0(w05); P(A4, A5, A6, A7, A0, A1, A2, A3, w04, K[52]);
+    w05 += S1(w03) + w14 + S0(w06); P(A3, A4, A5, A6, A7, A0, A1, A2, w05, K[53]);
+    w06 += S1(w04) + w15 + S0(w07); P(A2, A3, A4, A5, A6, A7, A0, A1, w06, K[54]);
+    w07 += S1(w05) + w00 + S0(w08); P(A1, A2, A3, A4, A5, A6, A7, A0, w07, K[55]);
+    w08 += S1(w06) + w01 + S0(w09); P(A0, A1, A2, A3, A4, A5, A6, A7, w08, K[56]);
+    w09 += S1(w07) + w02 + S0(w10); P(A7, A0, A1, A2, A3, A4, A5, A6, w09, K[57]);
+    w10 += S1(w08) + w03 + S0(w11); P(A6, A7, A0, A1, A2, A3, A4, A5, w10, K[58]);
+    w11 += S1(w09) + w04 + S0(w12); P(A5, A6, A7, A0, A1, A2, A3, A4, w11, K[59]);
+    w12 += S1(w10) + w05 + S0(w13); P(A4, A5, A6, A7, A0, A1, A2, A3, w12, K[60]);
+    w13 += S1(w11) + w06 + S0(w14); P(A3, A4, A5, A6, A7, A0, A1, A2, w13, K[61]);
+    w14 += S1(w12) + w07 + S0(w15); P(A2, A3, A4, A5, A6, A7, A0, A1, w14, K[62]);
+    w15 += S1(w13) + w08 + S0(w00); P(A1, A2, A3, A4, A5, A6, A7, A0, w15, K[63]);
+
+    //*********** 2nd SHA-256 ***********
+    uint32_t d0 = A0 + digest[0];
+    uint32_t d1 = A1 + digest[1];
+    uint32_t d2 = A2 + digest[2];
+    uint32_t d3 = A3 + digest[3];
+    uint32_t d4 = A4 + digest[4];
+    uint32_t d5 = A5 + digest[5];
+    uint32_t d6 = A6 + digest[6];
+    uint32_t d7 = A7 + digest[7];
+
+    A0 = 0x6A09E667U; A1 = 0xBB67AE85U; A2 = 0x3C6EF372U; A3 = 0xA54FF53AU;
+    A4 = 0x510E527FU; A5 = 0x9B05688CU; A6 = 0x1F83D9ABU; A7 = 0x5BE0CD19U;
+
+    P(A0, A1, A2, A3, A4, A5, A6, A7, d0, K[0]);
+    P(A7, A0, A1, A2, A3, A4, A5, A6, d1, K[1]);
+    P(A6, A7, A0, A1, A2, A3, A4, A5, d2, K[2]);
+    P(A5, A6, A7, A0, A1, A2, A3, A4, d3, K[3]);
+    P(A4, A5, A6, A7, A0, A1, A2, A3, d4, K[4]);
+    P(A3, A4, A5, A6, A7, A0, A1, A2, d5, K[5]);
+    P(A2, A3, A4, A5, A6, A7, A0, A1, d6, K[6]);
+    P(A1, A2, A3, A4, A5, A6, A7, A0, d7, K[7]);
+
+    // Rounds 8..15 (W[8]=0x80000000, W[9..14]=0, W[15]=256):
+    P_CONST(A0, A1, A2, A3, A4, A5, A6, A7, K[8] + 0x80000000U);
+    P_CONST(A7, A0, A1, A2, A3, A4, A5, A6, K[9]);
+    P_CONST(A6, A7, A0, A1, A2, A3, A4, A5, K[10]);
+    P_CONST(A5, A6, A7, A0, A1, A2, A3, A4, K[11]);
+    P_CONST(A4, A5, A6, A7, A0, A1, A2, A3, K[12]);
+    P_CONST(A3, A4, A5, A6, A7, A0, A1, A2, K[13]);
+    P_CONST(A2, A3, A4, A5, A6, A7, A0, A1, K[14]);
+    P_CONST(A1, A2, A3, A4, A5, A6, A7, A0, K[15] + 256U);
+
+    // Rounds 16..31 (zero-eliminated schedule for 2nd SHA-256):
+    w00 = S0(d1) + d0;             P(A0, A1, A2, A3, A4, A5, A6, A7, w00, K[16]);
+    w01 = S1(256U) + S0(d2) + d1;  P(A7, A0, A1, A2, A3, A4, A5, A6, w01, K[17]);
+    w02 = S1(w00) + S0(d3) + d2;   P(A6, A7, A0, A1, A2, A3, A4, A5, w02, K[18]);
+    w03 = S1(w01) + S0(d4) + d3;   P(A5, A6, A7, A0, A1, A2, A3, A4, w03, K[19]);
+    w04 = S1(w02) + S0(d5) + d4;   P(A4, A5, A6, A7, A0, A1, A2, A3, w04, K[20]);
+    w05 = S1(w03) + S0(d6) + d5;   P(A3, A4, A5, A6, A7, A0, A1, A2, w05, K[21]);
+    w06 = S1(w04) + 256U + S0(d7) + d6; P(A2, A3, A4, A5, A6, A7, A0, A1, w06, K[22]);
+    w07 = S1(w05) + w00 + 0x11002000U + d7; P(A1, A2, A3, A4, A5, A6, A7, A0, w07, K[23]);
+    w08 = S1(w06) + w01 + 0x80000000U;      P(A0, A1, A2, A3, A4, A5, A6, A7, w08, K[24]);
+    w09 = S1(w07) + w02;           P(A7, A0, A1, A2, A3, A4, A5, A6, w09, K[25]);
+    w10 = S1(w08) + w03;           P(A6, A7, A0, A1, A2, A3, A4, A5, w10, K[26]);
+    w11 = S1(w09) + w04;           P(A5, A6, A7, A0, A1, A2, A3, A4, w11, K[27]);
+    w12 = S1(w10) + w05;           P(A4, A5, A6, A7, A0, A1, A2, A3, w12, K[28]);
+    w13 = S1(w11) + w06;           P(A3, A4, A5, A6, A7, A0, A1, A2, w13, K[29]);
+    w14 = S1(w12) + w07 + S0(256U);         P(A2, A3, A4, A5, A6, A7, A0, A1, w14, K[30]);
+    w15 = S1(w13) + w08 + S0(w00) + 256U;   P(A1, A2, A3, A4, A5, A6, A7, A0, w15, K[31]);
+
+    // Rounds 32..56:
+    w00 += S1(w14) + w09 + S0(w01); P(A0, A1, A2, A3, A4, A5, A6, A7, w00, K[32]);
+    w01 += S1(w15) + w10 + S0(w02); P(A7, A0, A1, A2, A3, A4, A5, A6, w01, K[33]);
+    w02 += S1(w00) + w11 + S0(w03); P(A6, A7, A0, A1, A2, A3, A4, A5, w02, K[34]);
+    w03 += S1(w01) + w12 + S0(w04); P(A5, A6, A7, A0, A1, A2, A3, A4, w03, K[35]);
+    w04 += S1(w02) + w13 + S0(w05); P(A4, A5, A6, A7, A0, A1, A2, A3, w04, K[36]);
+    w05 += S1(w03) + w14 + S0(w06); P(A3, A4, A5, A6, A7, A0, A1, A2, w05, K[37]);
+    w06 += S1(w04) + w15 + S0(w07); P(A2, A3, A4, A5, A6, A7, A0, A1, w06, K[38]);
+    w07 += S1(w05) + w00 + S0(w08); P(A1, A2, A3, A4, A5, A6, A7, A0, w07, K[39]);
+    w08 += S1(w06) + w01 + S0(w09); P(A0, A1, A2, A3, A4, A5, A6, A7, w08, K[40]);
+    w09 += S1(w07) + w02 + S0(w10); P(A7, A0, A1, A2, A3, A4, A5, A6, w09, K[41]);
+    w10 += S1(w08) + w03 + S0(w11); P(A6, A7, A0, A1, A2, A3, A4, A5, w10, K[42]);
+    w11 += S1(w09) + w04 + S0(w12); P(A5, A6, A7, A0, A1, A2, A3, A4, w11, K[43]);
+    w12 += S1(w10) + w05 + S0(w13); P(A4, A5, A6, A7, A0, A1, A2, A3, w12, K[44]);
+    w13 += S1(w11) + w06 + S0(w14); P(A3, A4, A5, A6, A7, A0, A1, A2, w13, K[45]);
+    w14 += S1(w12) + w07 + S0(w15); P(A2, A3, A4, A5, A6, A7, A0, A1, w14, K[46]);
+    w15 += S1(w13) + w08 + S0(w00); P(A1, A2, A3, A4, A5, A6, A7, A0, w15, K[47]);
+
+    w00 += S1(w14) + w09 + S0(w01); P(A0, A1, A2, A3, A4, A5, A6, A7, w00, K[48]);
+    w01 += S1(w15) + w10 + S0(w02); P(A7, A0, A1, A2, A3, A4, A5, A6, w01, K[49]);
+    w02 += S1(w00) + w11 + S0(w03); P(A6, A7, A0, A1, A2, A3, A4, A5, w02, K[50]);
+    w03 += S1(w01) + w12 + S0(w04); P(A5, A6, A7, A0, A1, A2, A3, A4, w03, K[51]);
+    w04 += S1(w02) + w13 + S0(w05); P(A4, A5, A6, A7, A0, A1, A2, A3, w04, K[52]);
+    w05 += S1(w03) + w14 + S0(w06); P(A3, A4, A5, A6, A7, A0, A1, A2, w05, K[53]);
+    w06 += S1(w04) + w15 + S0(w07); P(A2, A3, A4, A5, A6, A7, A0, A1, w06, K[54]);
+    w07 += S1(w05) + w00 + S0(w08); P(A1, A2, A3, A4, A5, A6, A7, A0, w07, K[55]);
+    w08 += S1(w06) + w01 + S0(w09); P(A0, A1, A2, A3, A4, A5, A6, A7, w08, K[56]);
+
+    // Rounds 57..60 fast-forward (defer S2+F0 until after early exit):
+    w09 += S1(w07) + w02 + S0(w10);
+    uint32_t m1 = A6 + S3(A3) + F1(A3, A4, A5) + K[57] + w09;
+    uint32_t a2_new = A2 + m1;
+
+    w10 += S1(w08) + w03 + S0(w11);
+    uint32_t z1 = A5 + S3(a2_new) + F1(a2_new, A3, A4) + K[58] + w10;
+    uint32_t a1_new = A1 + z1;
+
+    w11 += S1(w09) + w04 + S0(w12);
+    uint32_t t1 = A4 + S3(a1_new) + F1(a1_new, a2_new, A3) + K[59] + w11;
+    uint32_t a0_new = A0 + t1;
+
+    w12 += S1(w10) + w05 + S0(w13);
+    temp1 = A3 + S3(a0_new) + F1(a0_new, a1_new, a2_new) + K[60] + w12;
+    uint32_t a7 = A7 + temp1;
+    if (__builtin_expect((uint32_t)(a7 & 0xFFFFU) != 0x32E7U, 1))
         return false;
 
-    //Post 57
-    uint32_t m2 = S2(A[7]) + F0(A[7], d58_a0, d57_a1);
-    A[6] = m1 + m2;
+    uint32_t m2 = S2(A7) + F0(A7, A0, A1);
+    A6 = m1 + m2;
 
-    //Post 58
-    uint32_t z2 = S2(A[6]) + F0(A[6], A[7], d58_a0);
-    A[5] = z1 + z2;
+    uint32_t z2 = S2(A6) + F0(A6, A7, A0);
+    A5 = z1 + z2;
 
-    //Post 59
-    uint32_t t2 = S2(A[5]) + F0(A[5], A[6], A[7]);
-    //uint32_t t2 = S2(A[5]) + F0(A[5], A[6], a7);
-    A[4] = t1 + t2;
+    uint32_t t2 = S2(A5) + F0(A5, A6, A7);
+    A4 = t1 + t2;
 
-    //Post 60
-    A[7] = a7;
-    temp2 = S2(A[4]) + F0(A[4], A[5], A[6]);
-    A[3] = temp1 + temp2;
+    A2 = a2_new;
+    A1 = a1_new;
+    A0 = a0_new;
+    A7 = a7;
+    temp2 = S2(A4) + F0(A4, A5, A6);
+    A3 = temp1 + temp2;
 
-    P(A[3], A[4], A[5], A[6], A[7], A[0], A[1], A[2], R(61), K[61]);
-    P(A[2], A[3], A[4], A[5], A[6], A[7], A[0], A[1], R(62), K[62]);
-    P(A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[0], R(63), K[63]);
+    w13 += S1(w11) + w06 + S0(w14); P(A3, A4, A5, A6, A7, A0, A1, A2, w13, K[61]);
+    w14 += S1(w12) + w07 + S0(w15); P(A2, A3, A4, A5, A6, A7, A0, A1, w14, K[62]);
+    w15 += S1(w13) + w08 + S0(w00); P(A1, A2, A3, A4, A5, A6, A7, A0, w15, K[63]);
 
-#if 1
-    temp1 = 0x6A09E667 + A[0]; ((uint32_t*)doubleHash)[0] = (temp1 << 24) | ((temp1 << 8) & 0x00FF0000) | ((temp1 >> 8) & 0x0000FF00) | (temp1 >> 24);
-    temp1 = 0xBB67AE85 + A[1]; ((uint32_t*)doubleHash)[1] = (temp1 << 24) | ((temp1 << 8) & 0x00FF0000) | ((temp1 >> 8) & 0x0000FF00) | (temp1 >> 24);
-    temp1 = 0x3C6EF372 + A[2]; ((uint32_t*)doubleHash)[2] = (temp1 << 24) | ((temp1 << 8) & 0x00FF0000) | ((temp1 >> 8) & 0x0000FF00) | (temp1 >> 24);
-    temp1 = 0xA54FF53A + A[3]; ((uint32_t*)doubleHash)[3] = (temp1 << 24) | ((temp1 << 8) & 0x00FF0000) | ((temp1 >> 8) & 0x0000FF00) | (temp1 >> 24);
-    temp1 = 0x510E527F + A[4]; ((uint32_t*)doubleHash)[4] = (temp1 << 24) | ((temp1 << 8) & 0x00FF0000) | ((temp1 >> 8) & 0x0000FF00) | (temp1 >> 24);
-    temp1 = 0x9B05688C + A[5]; ((uint32_t*)doubleHash)[5] = (temp1 << 24) | ((temp1 << 8) & 0x00FF0000) | ((temp1 >> 8) & 0x0000FF00) | (temp1 >> 24);
-    temp1 = 0x1F83D9AB + A[6]; ((uint32_t*)doubleHash)[6] = (temp1 << 24) | ((temp1 << 8) & 0x00FF0000) | ((temp1 >> 8) & 0x0000FF00) | (temp1 >> 24);
-    temp1 = 0x5BE0CD19 + A[7]; ((uint32_t*)doubleHash)[7] = (temp1 << 24) | ((temp1 << 8) & 0x00FF0000) | ((temp1 >> 8) & 0x0000FF00) | (temp1 >> 24);
-#else
-    PUT_UINT32_BE(0x6A09E667 + A[0], doubleHash, 0);
-    PUT_UINT32_BE(0xBB67AE85 + A[1], doubleHash, 4);
-    PUT_UINT32_BE(0x3C6EF372 + A[2], doubleHash, 8);
-    PUT_UINT32_BE(0xA54FF53A + A[3], doubleHash, 12);
-    PUT_UINT32_BE(0x510E527F + A[4], doubleHash, 16);
-    PUT_UINT32_BE(0x9B05688C + A[5], doubleHash, 20);
-    PUT_UINT32_BE(0x1F83D9AB + A[6], doubleHash, 24);
-    PUT_UINT32_BE(0x5BE0CD19 + A[7], doubleHash, 28);
-#endif
+    ((uint32_t*)doubleHash)[0] = __builtin_bswap32(0x6A09E667U + A0);
+    ((uint32_t*)doubleHash)[1] = __builtin_bswap32(0xBB67AE85U + A1);
+    ((uint32_t*)doubleHash)[2] = __builtin_bswap32(0x3C6EF372U + A2);
+    ((uint32_t*)doubleHash)[3] = __builtin_bswap32(0xA54FF53AU + A3);
+    ((uint32_t*)doubleHash)[4] = __builtin_bswap32(0x510E527FU + A4);
+    ((uint32_t*)doubleHash)[5] = __builtin_bswap32(0x9B05688CU + A5);
+    ((uint32_t*)doubleHash)[6] = __builtin_bswap32(0x1F83D9ABU + A6);
+    ((uint32_t*)doubleHash)[7] = __builtin_bswap32(0x5BE0CD19U + A7);
     return true;
 }

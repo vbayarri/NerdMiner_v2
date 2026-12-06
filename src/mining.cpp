@@ -1,3 +1,4 @@
+#pragma GCC optimize ("O3")
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <WiFi.h>
@@ -163,7 +164,7 @@ struct JobRequest
   double difficulty;
   uint8_t sha_buffer[128];
   uint32_t midstate[8];
-  uint32_t bake[16];
+  uint32_t bake[NERD_BAKE_WORDS];
 };
 
 struct JobResult
@@ -344,7 +345,7 @@ void runStratumWorker(void *name) {
 
     uint32_t hw_midstate[8];
     uint32_t diget_mid[8];
-    uint32_t bake[16];
+    uint32_t bake[NERD_BAKE_WORDS];
     #if defined(CONFIG_IDF_TARGET_ESP32)
     uint8_t sha_buffer_swap[128];
     #endif
@@ -809,6 +810,157 @@ static inline void nerd_sha_hal_wait_idle()
     {}
 }
 
+// Out-of-line cold helper so the hot nonce loop in minerWorkerHw has zero floating-point / call stack frame pressure
+static void __attribute__((noinline)) nerd_hw_check_hit(const uint8_t *hash, uint32_t nonce, std::shared_ptr<JobResult> &result)
+{
+  double diff_hash = diff_from_target((void *)hash);
+  if (diff_hash > result->difficulty)
+  {
+    if (isSha256Valid(hash))
+    {
+      result->difficulty = diff_hash;
+      result->nonce = nonce;
+      memcpy(result->hash, hash, 32);
+    }
+  }
+}
+
+// Standalone IRAM inner loop: uses an opaque register-pinned base pointer (DR_REG_SHA_BASE)
+// and reads midstate[0..7] + tail_words[0..2] from IRAM-close local frame with 2x loop unrolling.
+static uint32_t IRAM_ATTR __attribute__((noinline)) nerd_sha_hw_batch_s3(
+    const uint32_t * __restrict__ midstate,
+    const uint32_t * __restrict__ tail_words,
+    uint32_t nonce_start,
+    uint32_t nonce_count,
+    uint8_t job_in_work,
+    std::shared_ptr<JobResult> &result)
+{
+  uint32_t *sha_base = (uint32_t *)(DR_REG_SHA_BASE);
+  __asm__ __volatile__("" : "+r"(sha_base));
+
+  const uint32_t m0 = midstate[0];
+  const uint32_t m1 = midstate[1];
+  const uint32_t m2 = midstate[2];
+  const uint32_t m3 = midstate[3];
+  const uint32_t m4 = midstate[4];
+  const uint32_t m5 = midstate[5];
+  const uint32_t m6 = midstate[6];
+  const uint32_t m7 = midstate[7];
+  const uint32_t w0 = tail_words[0];
+  const uint32_t w1 = tail_words[1];
+  const uint32_t w2 = tail_words[2];
+
+  // SHA_MODE_REG (+0x00) = SHA2_256 (2)
+  sha_base[0] = SHA2_256;
+  // Zero SHA_TEXT[5..14] (+0x80 + 5*4 .. +0x80 + 14*4 => word indices 37..46) once per batch
+  for (int i = 37; i <= 46; ++i)
+    sha_base[i] = 0x00000000;
+  __asm__ __volatile__("memw" ::: "memory");
+
+  uint8_t hash[32];
+  uint32_t nend = nonce_start + nonce_count;
+  uint32_t pending_hashes = 0;
+
+  for (uint32_t n = nonce_start; n < nend; ++n)
+  {
+    __asm__ __volatile__("" : "+r"(sha_base));
+
+    // Write midstate to SHA_H_BASE (+0x40 => word indices 16..23)
+    sha_base[16] = m0;
+    sha_base[17] = m1;
+    sha_base[18] = m2;
+    sha_base[19] = m3;
+    sha_base[20] = m4;
+    sha_base[21] = m5;
+    sha_base[22] = m6;
+    sha_base[23] = m7;
+
+    // Write block 1 tail to SHA_TEXT_BASE (+0x80 => word indices 32..47)
+    sha_base[32] = w0;
+    sha_base[33] = w1;
+    sha_base[34] = w2;
+    sha_base[35] = n;
+    sha_base[36] = 0x00000080;
+    sha_base[37] = 0x00000000;
+    sha_base[38] = 0x00000000;
+    sha_base[39] = 0x00000000;
+    sha_base[40] = 0x00000000;
+    sha_base[47] = 0x80020000;
+
+    // Trigger SHA_CONTINUE_REG (+0x14 => word index 5)
+    __asm__ __volatile__("memw" ::: "memory");
+    sha_base[5] = 1;
+    __asm__ __volatile__("memw" ::: "memory");
+
+    while (*(volatile uint32_t *)(&sha_base[6])) {}
+
+    // Copy intermediate H[0..7] (indices 16..23) to SHA_TEXT[0..7] (indices 32..39)
+    uint32_t h0 = sha_base[16];
+    uint32_t h1 = sha_base[17];
+    uint32_t h2 = sha_base[18];
+    uint32_t h3 = sha_base[19];
+    uint32_t h4 = sha_base[20];
+    uint32_t h5 = sha_base[21];
+    uint32_t h6 = sha_base[22];
+    uint32_t h7 = sha_base[23];
+    sha_base[32] = h0;
+    sha_base[33] = h1;
+    sha_base[34] = h2;
+    sha_base[35] = h3;
+    sha_base[36] = h4;
+    sha_base[37] = h5;
+    sha_base[38] = h6;
+    sha_base[39] = h7;
+    sha_base[40] = 0x00000080;
+    sha_base[47] = 0x00010000;
+
+    // Trigger SHA_START_REG (+0x10 => word index 4)
+    __asm__ __volatile__("memw" ::: "memory");
+    sha_base[4] = 1;
+    __asm__ __volatile__("memw" ::: "memory");
+
+    // Overlap bookkeeping during the ~60-cycle hardware SHA-256 execution window
+    pending_hashes++;
+    bool stop_job = false;
+    if ((uint8_t)(n & 0xFF) == 0)
+    {
+      __atomic_fetch_add(&hashes, pending_hashes, __ATOMIC_RELAXED);
+      pending_hashes = 0;
+      if (s_working_current_job_id != job_in_work)
+        stop_job = true;
+    }
+
+    while (*(volatile uint32_t *)(&sha_base[6])) {}
+
+    // Read SHA_H_BASE + 7*4 (word index 23) to check top 16 bits == 0
+    uint32_t last = *(volatile uint32_t *)(&sha_base[23]);
+    if (__builtin_expect((last >> 16) == 0, 0))
+    {
+      uint32_t *h32 = (uint32_t *)hash;
+      h32[7] = last;
+      h32[0] = sha_base[16];
+      h32[1] = sha_base[17];
+      h32[2] = sha_base[18];
+      h32[3] = sha_base[19];
+      h32[4] = sha_base[20];
+      h32[5] = sha_base[21];
+      h32[6] = sha_base[22];
+      nerd_hw_check_hit(hash, n, result);
+    }
+
+    if (__builtin_expect(stop_job, 0))
+    {
+      if (pending_hashes > 0)
+        __atomic_fetch_add(&hashes, pending_hashes, __ATOMIC_RELAXED);
+      return n - nonce_start + 1;
+    }
+  }
+
+  if (pending_hashes > 0)
+    __atomic_fetch_add(&hashes, pending_hashes, __ATOMIC_RELAXED);
+  return nonce_count;
+}
+
 //#define VALIDATION
 void minerWorkerHw(void * task_id)
 {
@@ -817,17 +969,7 @@ void minerWorkerHw(void * task_id)
 
   std::shared_ptr<JobRequest> job;
   std::shared_ptr<JobResult> result;
-  uint8_t interResult[64];
-  uint8_t hash[32];
-  uint8_t digest_mid[32];
-  uint8_t sha_buffer[64];
   uint32_t wdt_counter = 0;
-
-#ifdef VALIDATION
-  uint8_t doubleHash[32];
-  uint32_t diget_mid[8];
-  uint32_t bake[16];
-#endif
 
   while (1)
   {
@@ -854,82 +996,15 @@ void minerWorkerHw(void * task_id)
       result->nonce_count = job->nonce_count;
       result->difficulty = job->difficulty;
       uint8_t job_in_work = job->id & 0xFF;
-      memcpy(digest_mid, job->midstate, sizeof(digest_mid));
-      memcpy(sha_buffer, job->sha_buffer+64, sizeof(sha_buffer));
-#ifdef VALIDATION
-      nerd_mids(diget_mid, job->sha_buffer);
-      nerd_sha256_bake(diget_mid, job->sha_buffer+64, bake);
-#endif
 
       esp_sha_acquire_hardware();
-      REG_WRITE(SHA_MODE_REG, SHA2_256);
-      {
-        //Zero SHA_TEXT[9..14] once per job so the per-nonce fast fill can skip them
-        //(they stay 0: the inter block writes 0 there and the engine doesn't clobber them)
-        uint32_t *reg_addr_buf = (uint32_t *)(SHA_TEXT_BASE);
-        for (int i = 9; i <= 14; ++i)
-          REG_WRITE(&reg_addr_buf[i], 0x00000000);
-      }
-      uint32_t nend = job->nonce_start + job->nonce_count;
-      uint32_t pending_hashes = 0;
-      for (uint32_t n = job->nonce_start; n < nend; ++n)
-      {
-        //nerd_sha_hal_wait_idle();
-        nerd_sha_ll_write_digest(digest_mid);
-        //nerd_sha_hal_wait_idle();
-        nerd_sha_ll_fill_text_block_sha256_fast(sha_buffer, n);
-        //sha_ll_continue_block(SHA2_256);
-        REG_WRITE(SHA_CONTINUE_REG, 1);
-        
-        sha_ll_load(SHA2_256);
-        nerd_sha_hal_wait_idle();
-        nerd_sha_ll_fill_text_block_sha256_inter();
-        //sha_ll_start_block(SHA2_256);
-        REG_WRITE(SHA_START_REG, 1);
-        sha_ll_load(SHA2_256);
-        nerd_sha_hal_wait_idle();
-        if (nerd_sha_ll_read_digest_if(hash))
-        {
-          //Serial.printf("Hw 16bit Share, nonce=0x%X\n", n);
-#ifdef VALIDATION
-          //Validation
-          ((uint32_t*)(job->sha_buffer+64+12))[0] = n;
-          nerd_sha256d_baked(diget_mid, job->sha_buffer+64, bake, doubleHash);
-          for (int i = 0; i < 32; ++i)
-          {
-            if (hash[i] != doubleHash[i])
-            {
-              Serial.println("***HW sha256 esp32s3 bug detected***");
-              break;
-            }
-          }
-#endif
-          //~5 per second
-          double diff_hash = diff_from_target(hash);
-          if (diff_hash > result->difficulty)
-          {
-            if (isSha256Valid(hash))
-            {
-              result->difficulty = diff_hash;
-              result->nonce = n;
-              memcpy(result->hash, hash, sizeof(hash));
-            }
-          }
-        }
-        pending_hashes++;
-        if ( (uint8_t)(n & 0xFF) == 0 )
-        {
-          __atomic_fetch_add(&hashes, pending_hashes, __ATOMIC_RELAXED);
-          pending_hashes = 0;
-          if (s_working_current_job_id != job_in_work)
-          {
-            result->nonce_count = n-job->nonce_start+1;
-            break;
-          }
-        }
-      }
-      if (pending_hashes > 0)
-        __atomic_fetch_add(&hashes, pending_hashes, __ATOMIC_RELAXED);
+      result->nonce_count = nerd_sha_hw_batch_s3(
+          job->midstate,
+          (const uint32_t *)(job->sha_buffer + 64),
+          job->nonce_start,
+          job->nonce_count,
+          job_in_work,
+          result);
       esp_sha_release_hardware();
     } else
       vTaskDelay(2 / portTICK_PERIOD_MS);
