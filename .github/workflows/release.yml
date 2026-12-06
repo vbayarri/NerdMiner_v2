@@ -1,9 +1,12 @@
 name: Nerdminer Release
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
 
 jobs:
   build:
@@ -23,6 +26,10 @@ jobs:
           python-version: '3.9'
       - name: Install PlatformIO Core
         run: pip install --upgrade platformio
+      - name: Run Deterministic Bitcoin & Stratum Test Suite (ASan)
+        run: |
+          g++ -O3 -fsanitize=address,undefined -Isrc -Isrc/ShaTests test/test_bitcoin_suite.cpp -o test_bitcoin_suite
+          ./test_bitcoin_suite
       - name: Build PlatformIO Project
         run: pio run
       - name: Archive firmware files
@@ -42,13 +49,13 @@ jobs:
       discussions: write
       issues: write
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     steps:
       - uses: trstringer/manual-approval@v1
         timeout-minutes: 120
         with:
           secret: ${{ github.TOKEN }}
-          approvers: BitMaker-hub
+          approvers: ${{ github.repository_owner }}
           minimum-approvals: 1
           issue-title: "Releasing Nerdminer version ${{ needs.build.outputs.version }}"
           issue-body: "Please approve or deny the release of ${{ needs.build.outputs.version }}."
