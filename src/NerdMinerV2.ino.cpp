@@ -73,6 +73,9 @@ void setup()
 #endif //MONITOR_SPEED
 
   Serial.setTimeout(0);
+  #if ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0);
+  #endif
   delay(SECOND_MS/10);
 
   esp_task_wdt_init(WDT_MINER_TIMEOUT, true);
