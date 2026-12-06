@@ -359,29 +359,22 @@ void runStratumWorker(void *name) {
       {
           case MINING_NOTIFY:         if(parse_mining_notify(line, mJob))
                                       {
-                                          {
-                                            std::lock_guard<std::mutex> lock(s_job_mutex);
-                                            s_job_request_list_sw.clear();
-                                            #ifdef HARDWARE_SHA265
-                                            s_job_request_list_hw.clear();
-                                            #endif
-                                          }
                                           //Increse templates readed
                                           templates++;
-                                          job_pool++;
-                                          s_working_current_job_id = job_pool & 0xFF; //Terminate current job in thread
 
                                           last_job_time = millis();
                                           mLastTXtoPool = last_job_time;
 
                                           {
-                                            std::lock_guard<std::mutex> lock(s_job_mutex);
-                                            uint32_t mh = hashes/1000000;
-                                            Mhashes += mh;
-                                            hashes -= mh*1000000;
+                                            uint32_t h_now = __atomic_load_n(&hashes, __ATOMIC_RELAXED);
+                                            uint32_t mh = h_now / 1000000;
+                                            if (mh > 0) {
+                                              Mhashes += mh;
+                                              __atomic_fetch_sub(&hashes, mh * 1000000, __ATOMIC_RELAXED);
+                                            }
                                           }
 
-                                          //Prepare data for new jobs
+                                          //Prepare data for new jobs BEFORE stopping workers so queue is never empty
                                           mMiner=calculateMiningData(mWorker, mJob);
 
                                           memset(mMiner.bytearray_blockheader+80, 0, 128-80);
@@ -394,10 +387,9 @@ void runStratumWorker(void *name) {
 
                                           #ifdef HARDWARE_SHA265
                                           #if defined(CONFIG_IDF_TARGET_ESP32S2) || defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32C3)
-                                            esp_sha_acquire_hardware();
-                                            sha_hal_hash_block(SHA2_256,  mMiner.bytearray_blockheader, 64/4, true);
-                                            sha_hal_read_digest(SHA2_256, hw_midstate);
-                                            esp_sha_release_hardware();
+                                            // Compute hw_midstate in software via bswap32(diget_mid) to avoid acquiring/blocking the HW SHA engine!
+                                            for (int i = 0; i < 8; ++i)
+                                              hw_midstate[i] = __builtin_bswap32(diget_mid[i]);
                                           #endif
                                           #endif
 
@@ -416,10 +408,15 @@ void runStratumWorker(void *name) {
                                             #endif
                                               nonce_pool = 0xDA54E700;  //nonce 0x00000000 is not possible, start from some random nonce
                                           #endif
-                                          
 
                                           {
                                             std::lock_guard<std::mutex> lock(s_job_mutex);
+                                            s_job_request_list_sw.clear();
+                                            #ifdef HARDWARE_SHA265
+                                            s_job_request_list_hw.clear();
+                                            #endif
+                                            job_pool++;
+                                            s_working_current_job_id = job_pool & 0xFF; //Switch workers immediately to the pre-filled new queue
                                             for (int i = 0; i < JOB_QUEUE_DEPTH; ++ i)
                                             {
                                               #if 1
@@ -622,7 +619,6 @@ void minerWorkerSw(void * task_id)
       std::lock_guard<std::mutex> lock(s_job_mutex);
       if (result)
       {
-        hashes += result->nonce_count;
         if (result->nonce != 0xFFFFFFFF && s_job_result_list.size() < JOB_RESULT_MAX)
           s_job_result_list.push_back(result);
         result.reset();
@@ -642,6 +638,7 @@ void minerWorkerSw(void * task_id)
       result->id = job->id;
       result->nonce_count = job->nonce_count;
       uint8_t job_in_work = job->id & 0xFF;
+      uint32_t pending_hashes = 0;
       for (uint32_t n = 0; n < job->nonce_count; ++n)
       {
         ((uint32_t*)(job->sha_buffer+64+12))[0] = job->nonce_start+n;
@@ -656,12 +653,20 @@ void minerWorkerSw(void * task_id)
           }
         }
 
-        if ( (uint16_t)(n & 0xFF) == 0 &&s_working_current_job_id != job_in_work)
+        pending_hashes++;
+        if ( (uint16_t)(n & 0xFF) == 0 )
         {
-          result->nonce_count = n+1;
-          break;
+          __atomic_fetch_add(&hashes, pending_hashes, __ATOMIC_RELAXED);
+          pending_hashes = 0;
+          if (s_working_current_job_id != job_in_work)
+          {
+            result->nonce_count = n+1;
+            break;
+          }
         }
       }
+      if (pending_hashes > 0)
+        __atomic_fetch_add(&hashes, pending_hashes, __ATOMIC_RELAXED);
     } else
       vTaskDelay(2 / portTICK_PERIOD_MS);
 
@@ -830,7 +835,6 @@ void minerWorkerHw(void * task_id)
       std::lock_guard<std::mutex> lock(s_job_mutex);
       if (result)
       {
-        hashes += result->nonce_count;
         if (result->nonce != 0xFFFFFFFF && s_job_result_list.size() < JOB_RESULT_MAX)
           s_job_result_list.push_back(result);
         result.reset();
@@ -867,6 +871,7 @@ void minerWorkerHw(void * task_id)
           REG_WRITE(&reg_addr_buf[i], 0x00000000);
       }
       uint32_t nend = job->nonce_start + job->nonce_count;
+      uint32_t pending_hashes = 0;
       for (uint32_t n = job->nonce_start; n < nend; ++n)
       {
         //nerd_sha_hal_wait_idle();
@@ -911,14 +916,20 @@ void minerWorkerHw(void * task_id)
             }
           }
         }
-        if (
-             (uint8_t)(n & 0xFF) == 0 &&
-             s_working_current_job_id != job_in_work)
+        pending_hashes++;
+        if ( (uint8_t)(n & 0xFF) == 0 )
         {
-          result->nonce_count = n-job->nonce_start+1;
-          break;
+          __atomic_fetch_add(&hashes, pending_hashes, __ATOMIC_RELAXED);
+          pending_hashes = 0;
+          if (s_working_current_job_id != job_in_work)
+          {
+            result->nonce_count = n-job->nonce_start+1;
+            break;
+          }
         }
       }
+      if (pending_hashes > 0)
+        __atomic_fetch_add(&hashes, pending_hashes, __ATOMIC_RELAXED);
       esp_sha_release_hardware();
     } else
       vTaskDelay(2 / portTICK_PERIOD_MS);
@@ -1079,7 +1090,6 @@ void minerWorkerHw(void * task_id)
       std::lock_guard<std::mutex> lock(s_job_mutex);
       if (result)
       {
-        hashes += result->nonce_count;
         if (result->nonce != 0xFFFFFFFF && s_job_result_list.size() < JOB_RESULT_MAX)
           s_job_result_list.push_back(result);
         result.reset();
@@ -1102,6 +1112,7 @@ void minerWorkerHw(void * task_id)
       memcpy(sha_buffer, job->sha_buffer, 80);
 
       esp_sha_lock_engine(SHA2_256);
+      uint32_t pending_hashes = 0;
       for (uint32_t n = 0; n < job->nonce_count; ++n)
       {
         //((uint32_t*)(sha_buffer+64+12))[0] = __builtin_bswap32(job->nonce_start+n);
@@ -1140,14 +1151,20 @@ void minerWorkerHw(void * task_id)
             }
           }
         }
-        if (
-             (uint8_t)(n & 0xFF) == 0 &&
-             s_working_current_job_id != job_in_work)
+        pending_hashes++;
+        if ( (uint8_t)(n & 0xFF) == 0 )
         {
-          result->nonce_count = n+1;
-          break;
+          __atomic_fetch_add(&hashes, pending_hashes, __ATOMIC_RELAXED);
+          pending_hashes = 0;
+          if (s_working_current_job_id != job_in_work)
+          {
+            result->nonce_count = n+1;
+            break;
+          }
         }
       }
+      if (pending_hashes > 0)
+        __atomic_fetch_add(&hashes, pending_hashes, __ATOMIC_RELAXED);
       esp_sha_unlock_engine(SHA2_256);
     } else
       vTaskDelay(2 / portTICK_PERIOD_MS);
@@ -1266,11 +1283,7 @@ void runMonitor(void *name)
     { 
       mLastCheck = now_millis;
       last_update_millis = now_millis;
-      unsigned long currentKHashes;
-      {
-        std::lock_guard<std::mutex> lock(s_job_mutex);
-        currentKHashes = (Mhashes * 1000) + hashes / 1000;
-      }
+      unsigned long currentKHashes = (Mhashes * 1000) + __atomic_load_n(&hashes, __ATOMIC_RELAXED) / 1000;
       elapsedKHs = currentKHashes - totalKHashes;
       totalKHashes = currentKHashes;
 
